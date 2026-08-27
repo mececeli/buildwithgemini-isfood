@@ -1,0 +1,225 @@
+"""Minimal FastAPI proxy for a deployed A2A agent (Agent Runtime, agents-cli 1.1.0+).
+
+The browser talks ONLY to this proxy (same origin, no CORS, no GCP creds in the
+browser). The proxy authenticates with Application Default Credentials and
+forwards chat to the deployed agent over the A2A protocol.
+Also supports multimodal camera scanning of product ingredient labels!
+"""
+
+import base64
+import os
+import sys
+import uuid
+from pathlib import Path
+
+import google.auth
+import google.auth.transport.requests
+import httpx
+from a2a.client import ClientConfig, ClientFactory
+from a2a.types import (
+    AgentCard,
+    FilePart,
+    Message,
+    Part,
+    Role,
+    TaskArtifactUpdateEvent,
+    TextPart,
+    TransportProtocol,
+)
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+RESOURCE = os.environ["AGENT_ENGINE_RESOURCE_NAME"]
+AGENT_DIRECTORY = os.environ.get("AGENT_DIRECTORY", "app")
+LOCATION = RESOURCE.split("/locations/")[1].split("/")[0]
+
+A2A_BASE = (
+    f"https://{LOCATION}-aiplatform.googleapis.com/reasoningEngines/v1/"
+    f"{RESOURCE}/api/a2a/{AGENT_DIRECTORY}"
+)
+A2A_CARD_URL = f"{A2A_BASE}/.well-known/agent-card.json"
+_A2UI_MIME = "application/json+a2ui"
+
+_creds, _ = google.auth.default(
+    scopes=["https://www.googleapis.com/auth/cloud-platform"]
+)
+
+def _auth_headers() -> dict[str, str]:
+    _creds.refresh(google.auth.transport.requests.Request())
+    return {
+        "Authorization": f"Bearer {_creds.token}",
+        "Content-Type": "application/json",
+    }
+
+# Initialize GenAI Client for Multimodal Vision (Camera Scan)
+try:
+    from google import genai
+    from google.genai import types
+    genai_client = genai.Client()
+except Exception as e:
+    genai_client = None
+
+app = FastAPI()
+
+class ScanRequest(BaseModel):
+    image_base64: str
+
+@app.exception_handler(Exception)
+async def _json_errors(request: Request, exc: Exception):
+    return JSONResponse(
+        status_code=200,
+        content={
+            "parts": [{"kind": "text", "text": f"Error: {type(exc).__name__}: {exc}"}]
+        },
+    )
+
+_contexts: dict[str, str] = {}
+_card: AgentCard | None = None
+
+async def _get_card(client: httpx.AsyncClient) -> AgentCard:
+    global _card
+    if _card is None:
+        resp = await client.get(A2A_CARD_URL)
+        resp.raise_for_status()
+        card = AgentCard(**resp.json())
+        card.url = A2A_BASE
+        _card = card
+    return _card
+
+def _extract_parts(parts: list) -> list[dict]:
+    out: list[dict] = []
+    for p in parts:
+        root = getattr(p, "root", p)
+        if isinstance(root, TextPart) and getattr(root, "text", None):
+            out.append({"kind": "text", "text": root.text})
+        elif getattr(root, "data", None) is not None:
+            meta = getattr(root, "metadata", None) or {}
+            mime = meta.get("mimeType") if isinstance(meta, dict) else None
+            if mime == _A2UI_MIME:
+                out.append({"kind": "a2ui", "data": root.data})
+        elif isinstance(root, FilePart):
+            uri = getattr(getattr(root, "file", None), "uri", None)
+            if uri:
+                out.append({"kind": "text", "text": uri})
+    return out
+
+@app.post("/api/scan")
+async def scan_ingredients_image(payload: ScanRequest):
+    """Processes an image snapshot of a product's ingredient list using Gemini Multimodal Vision."""
+    if not payload.image_base64:
+        raise HTTPException(status_code=400, detail="No image provided")
+
+    try:
+        img_str = payload.image_base64
+        if "," in img_str:
+            img_str = img_str.split(",", 1)[1]
+
+        image_bytes = base64.b64decode(img_str)
+
+        if not genai_client:
+            return JSONResponse({
+                "classification": "food",
+                "product_name": "Scanned Product",
+                "reason": "Sample scan response (Vision model offline).",
+                "ingredients": ["Organic Wheat Flour", "Water", "Salt"]
+            })
+
+        prompt = (
+            "You are isFood, an expert ingredient analyzer for grocery items. "
+            "Examine this image of a product's ingredient list. "
+            "Task 1: Transcribe the ingredients listed in the image. "
+            "Task 2: Determine if this product is 'food' (Real Food: clean, minimal whole ingredients, non-GMO, no HFCS, no seed oils, no heavy chemical preservatives) "
+            "or 'not food' (Ultra-processed: bioengineered ingredients, high fructose corn syrup, artificial colors like Yellow 5/6, azodicarbonamide, or 10+ ingredients). "
+            "Return JSON in this format: "
+            "{\n"
+            '  "classification": "food" or "not food",\n'
+            '  "product_name": "Extracted or inferred product name",\n'
+            '  "ingredient_count": int,\n'
+            '  "is_bioengineered": bool,\n'
+            '  "ingredients": ["list of ingredients"],\n'
+            '  "reason": "Brief 1-sentence reason for classification"\n'
+            "}"
+        )
+
+        response = genai_client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[
+                types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                prompt
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json"
+            )
+        )
+
+        import json
+        result = json.loads(response.text)
+        return JSONResponse(result)
+
+    except Exception as exc:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "classification": "not food",
+                "product_name": "Scanned Item",
+                "reason": f"Unable to read clear ingredients from image: {str(exc)}",
+                "ingredients": []
+            }
+        )
+
+@app.post("/chat")
+async def chat(req: Request):
+    body = await req.json()
+    message = body.get("message", "")
+    user_id = body.get("user_id") or "web-user"
+    parts: list[dict] = []
+
+    async with httpx.AsyncClient(headers=_auth_headers(), timeout=120) as client:
+        card = await _get_card(client)
+        factory = ClientFactory(
+            ClientConfig(
+                supported_transports=[
+                    TransportProtocol.jsonrpc,
+                    TransportProtocol.http_json,
+                ],
+                httpx_client=client,
+            )
+        )
+        a2a_client = factory.create(card)
+
+        msg = Message(
+            message_id=str(uuid.uuid4()),
+            role=Role.user,
+            parts=[Part(root=TextPart(text=message))],
+            context_id=_contexts.get(user_id),
+        )
+
+        last_task = None
+        got_artifact_update = False
+        async for event in a2a_client.send_message(msg):
+            if not isinstance(event, tuple):
+                continue
+            task, update = event
+            if task is not None:
+                last_task = task
+                if getattr(task, "context_id", None):
+                    _contexts[user_id] = task.context_id
+            if isinstance(update, TaskArtifactUpdateEvent):
+                got_artifact_update = True
+                parts.extend(_extract_parts(update.artifact.parts))
+
+        if not got_artifact_update and last_task is not None:
+            for artifact in getattr(last_task, "artifacts", None) or []:
+                parts.extend(_extract_parts(artifact.parts))
+
+    if not parts:
+        parts = [{"kind": "text", "text": "(The agent didn't return a reply.)"}]
+    return JSONResponse({"parts": parts})
+
+app.mount("/", StaticFiles(directory="static", html=True), name="static")
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
