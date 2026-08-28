@@ -1,12 +1,14 @@
-"""Minimal FastAPI proxy for a deployed A2A agent (Agent Runtime, agents-cli 1.1.0+).
+"""FastAPI Proxy & Web Application Server for isFood.
 
-The browser talks ONLY to this proxy (same origin, no CORS, no GCP creds in the
-browser). The proxy authenticates with Application Default Credentials and
-forwards chat to the deployed agent over the A2A protocol.
-Also supports multimodal camera scanning of product ingredient labels!
+Provides:
+- /chat: A2A proxy protocol endpoint to the deployed Agent Engine
+- /api/scan: Multimodal Gemini Vision camera label scanner endpoint
+- /api/catalog: Full product database endpoint for client-side grocery app UI
+- /api/check_id: Product ID verification endpoint
 """
 
 import base64
+import json
 import os
 import sys
 import uuid
@@ -31,6 +33,16 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+# Add root directory to sys.path to import BREAD_DATABASE and check_ingredients
+sys.path.append(str(Path(__file__).parent.parent))
+
+try:
+    from app.agent import BREAD_DATABASE, check_ingredients
+except ImportError:
+    BREAD_DATABASE = []
+    def check_ingredients(pid):
+        return {"error": "Dataset unavailable"}
+
 RESOURCE = os.environ["AGENT_ENGINE_RESOURCE_NAME"]
 AGENT_DIRECTORY = os.environ.get("AGENT_DIRECTORY", "app")
 LOCATION = RESOURCE.split("/locations/")[1].split("/")[0]
@@ -53,7 +65,6 @@ def _auth_headers() -> dict[str, str]:
         "Content-Type": "application/json",
     }
 
-# Initialize GenAI Client for Multimodal Vision (Camera Scan)
 try:
     from google import genai
     from google.genai import types
@@ -61,10 +72,13 @@ try:
 except Exception as e:
     genai_client = None
 
-app = FastAPI()
+app = FastAPI(title="isFood Web Application")
 
 class ScanRequest(BaseModel):
     image_base64: str
+
+class CheckIdRequest(BaseModel):
+    product_id: str
 
 @app.exception_handler(Exception)
 async def _json_errors(request: Request, exc: Exception):
@@ -104,6 +118,19 @@ def _extract_parts(parts: list) -> list[dict]:
             if uri:
                 out.append({"kind": "text", "text": uri})
     return out
+
+@app.get("/api/catalog")
+async def get_catalog():
+    """Returns the full 40 bread product database."""
+    return JSONResponse(BREAD_DATABASE)
+
+@app.post("/api/check_id")
+async def check_product_by_id(payload: CheckIdRequest):
+    """Evaluates a single product by its Product ID (e.g., BREAD-001)."""
+    result = check_ingredients(payload.product_id)
+    if "error" in result:
+        return JSONResponse({"error": result["error"]}, status_code=404)
+    return JSONResponse(result)
 
 @app.post("/api/scan")
 async def scan_ingredients_image(payload: ScanRequest):
@@ -154,7 +181,6 @@ async def scan_ingredients_image(payload: ScanRequest):
             )
         )
 
-        import json
         result = json.loads(response.text)
         return JSONResponse(result)
 
